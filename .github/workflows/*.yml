@@ -1,0 +1,662 @@
+name: NetHunter Setup & Report CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Stage scripts and fixtures to /root
+        run: |
+          sudo install -m 0755 nh_setup.sh /root/nh_setup.sh
+          sudo install -m 0755 nh_report_summary.py /root/nh_report_summary.py
+          sudo install -m 0755 test_nh_report_summary.py /root/test_nh_report_summary.py
+          sudo install -m 0755 run_nh_ci.sh /root/run_nh_ci.sh
+          sudo install -d /root/fixtures
+          sudo install -m 0644 .github/ci/empty.leases /root/fixtures/empty.leases
+
+      - name: Run NetHunter CI pipeline and capture digest + log
+        env:
+          PYTHON_BIN: ${{ steps.setup-python.outputs.python-path }}
+          DIGEST_OUT: ${{ github.workspace }}/artifacts/nh-digest-py${{ matrix.python-version }}.json
+          NH_LEASES_FILE: /root/fixtures/empty.leases
+        run: |
+          mkdir -p artifacts
+          sudo -E /root/run_nh_ci.sh | tee "${GITHUB_WORKSPACE}/artifacts/nh-ci-py${{ matrix.python-version }}.log"
+
+      - name: Upload JSON digest and CI log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nh-ci-py${{ matrix.python-version }}
+          path: |
+            artifacts/nh-digest-py${{ matrix.python-version }}.json
+            artifacts/nh-ci-py${{ matrix.python-version }}.log
+          if-no-files-found: warn
+
+  validate-leases-fixture:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Stage scripts and sample leases fixture to /root
+        run: |
+          sudo install -m 0755 nh_setup.sh /root/nh_setup.sh
+          sudo install -m 0755 nh_report_summary.py /root/nh_report_summary.py
+          sudo install -d /root/fixtures
+          sudo install -m 0644 .github/ci/sample.leases /root/fixtures/sample.leases
+
+      - name: Verify nh_setup.sh dhcp_lease_count against sample.leases
+        env:
+          NH_LEASES_FILE: /root/fixtures/sample.leases
+          EXPECTED_LEASE_COUNT: "2"
+        run: |
+          python3 - << 'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          expected_count = int(os.environ["EXPECTED_LEASE_COUNT"])
+          env = os.environ.copy()
+          env["SHOW_DHCP_LEASES"] = "1"
+          env["COMBINED_JSON"] = "1"
+
+          proc = subprocess.run(
+              [
+                  "sudo",
+                  "-E",
+                  "python3",
+                  "/root/nh_report_summary.py",
+                  "--run-setup",
+                  "--setup-path",
+                  "/root/nh_setup.sh",
+                  "--essid-scan",
+                  "--strict-schema",
+                  "--require-essid-scan",
+                  "--fail-on-warnings",
+                  "--fail-on-errors",
+                  "--fail-on-fallback",
+                  "--json-out",
+              ],
+              env=env,
+              text=True,
+              capture_output=True,
+              check=False,
+          )
+          if proc.returncode != 0:
+              print(f"Error: nh_report_summary.py failed (rc={proc.returncode})", file=sys.stderr)
+              print(proc.stderr, file=sys.stderr)
+              sys.exit(1)
+
+          digest = json.loads(proc.stdout)
+          if digest.get("valid_schema") is not True:
+              print(f"Error: valid_schema is not true: {digest!r}", file=sys.stderr)
+              sys.exit(1)
+
+          actual_count = digest.get("dhcp_lease_count")
+          if actual_count != expected_count:
+              print(
+                  f"Error: expected dhcp_lease_count={expected_count}, got {actual_count!r} (digest={digest!r})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"Verified dhcp_lease_count={actual_count} against sample.leases.")
+          PY
+
+      - name: Verify malformed, expired, and short dnsmasq lines are handled cleanly
+        env:
+          EXPECTED_LEASE_COUNT: "2"
+        run: |
+          python3 - << 'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+
+          expected_count = int(os.environ["EXPECTED_LEASE_COUNT"])
+          sample_path = "/root/fixtures/sample.leases"
+          with open(sample_path, "r", encoding="utf-8") as fh:
+              raw_sample = fh.read()
+
+          expected_leases = []
+          for line in raw_sample.splitlines():
+              parts = line.strip().split()
+              if len(parts) >= 4:
+                  expected_epoch = int(parts[0]) if parts[0].isdigit() else None
+                  expected_leases.append(
+                      {
+                          "mac": parts[1],
+                          "ip": parts[2],
+                          "hostname": parts[3],
+                          "expiry_epoch": expected_epoch,
+                      }
+                  )
+
+          if len(expected_leases) != expected_count:
+              print(
+                  f"Error: sample.leases has {len(expected_leases)} valid entries, expected {expected_count}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          non_numeric_ip = "192.168.50.12"
+          expired_epoch = 1700000000
+          expired_ip = "192.168.50.99"
+          expired_mac = "aa:bb:cc:dd:ee:99"
+          expired_host = "expired-client"
+
+          dirty_content = "\n".join(
+              [
+                  "",
+                  "   ",
+                  "short-line",
+                  "1900000000 aa:bb:cc:dd:ee:03",
+                  f"not-an-epoch aa:bb:cc:dd:ee:04 {non_numeric_ip} client-4",
+                  f"{expired_epoch} {expired_mac} {expired_ip} {expired_host} 01:{expired_mac}",
+                  raw_sample.rstrip("\n"),
+                  "corrupt\x00tail",
+              ]
+          ) + "\n"
+
+          with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tmp:
+              tmp.write(dirty_content)
+              dirty_path = tmp.name
+
+          try:
+              os.chmod(dirty_path, 0o644)
+              env = os.environ.copy()
+              env["NH_LEASES_FILE"] = dirty_path
+              env["SHOW_DHCP_LEASES"] = "1"
+              env["COMBINED_JSON"] = "1"
+
+              setup_proc = subprocess.run(
+                  ["sudo", "-E", "/root/nh_setup.sh"],
+                  env=env,
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if setup_proc.returncode != 0:
+                  print(f"Error: nh_setup.sh failed on dirty leases file (rc={setup_proc.returncode})", file=sys.stderr)
+                  print(setup_proc.stderr, file=sys.stderr)
+                  sys.exit(1)
+
+              payload = json.loads(setup_proc.stdout)
+              dhcp = payload.get("dhcp_leases") or {}
+              if dhcp.get("readable") is not True:
+                  print(f"Error: expected dhcp_leases.readable=true, got {dhcp!r}", file=sys.stderr)
+                  sys.exit(1)
+
+              leases = dhcp.get("leases")
+              if not isinstance(leases, list):
+                  print(f"Error: expected dhcp_leases.leases list, got {dhcp!r}", file=sys.stderr)
+                  sys.exit(1)
+
+              expired_entries = [e for e in leases if e.get("ip") == expired_ip]
+              if len(expired_entries) != 1:
+                  print(f"Error: expected 1 expired lease for {expired_ip}, got {expired_entries!r}", file=sys.stderr)
+                  sys.exit(1)
+              expired_entry = expired_entries[0]
+              if expired_entry.get("status") != "expired":
+                  print(
+                      f"Error: expired lease status expected 'expired', got {expired_entry.get('status')!r} ({expired_entry!r})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if expired_entry.get("remaining_seconds") != 0 or isinstance(expired_entry.get("remaining_seconds"), bool):
+                  print(
+                      f"Error: expired lease remaining_seconds expected 0, got {expired_entry.get('remaining_seconds')!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              expired_entry_epoch = expired_entry.get("expiry_epoch")
+              if (
+                  isinstance(expired_entry_epoch, bool)
+                  or not isinstance(expired_entry_epoch, int)
+                  or expired_entry_epoch != expired_epoch
+              ):
+                  print(
+                      f"Error: expired lease expiry_epoch expected {expired_epoch}, got {expired_entry_epoch!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if expired_entry.get("mac") != expired_mac or expired_entry.get("hostname") != expired_host:
+                  print(f"Error: expired lease identity mismatch: {expired_entry!r}", file=sys.stderr)
+                  sys.exit(1)
+
+              fallback_entries = [e for e in leases if e.get("ip") == non_numeric_ip]
+              if fallback_entries:
+                  allowed_fallbacks = (None, 0, -1)
+                  for entry in fallback_entries:
+                      epoch = entry.get("expiry_epoch")
+                      if isinstance(epoch, bool) or epoch not in allowed_fallbacks:
+                          print(
+                              f"Error: non-numeric lease expiry_epoch fallback invalid: {entry!r}",
+                              file=sys.stderr,
+                          )
+                          sys.exit(1)
+
+              expected_ips = {entry["ip"] for entry in expected_leases}
+              known_ips = expected_ips | {expired_ip, non_numeric_ip}
+              unknown_entries = [e for e in leases if e.get("ip") not in known_ips]
+              if unknown_entries:
+                  print(
+                      f"Error: unexpected unknown lease entries merged into leases: {unknown_entries!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              valid_leases = [e for e in leases if e.get("ip") in expected_ips]
+              seen_ips = set()
+              duplicate_ips = []
+              seen_macs = set()
+              duplicate_macs = []
+              seen_hostnames = set()
+              duplicate_hostnames = []
+              for entry in valid_leases:
+                  ip = entry.get("ip")
+                  if ip in seen_ips:
+                      duplicate_ips.append(ip)
+                  else:
+                      seen_ips.add(ip)
+
+                  mac = entry.get("mac")
+                  norm_mac = mac.lower() if isinstance(mac, str) else mac
+                  if norm_mac in seen_macs:
+                      duplicate_macs.append(norm_mac)
+                  else:
+                      seen_macs.add(norm_mac)
+
+                  hostname = entry.get("hostname")
+                  norm_hostname = hostname.lower() if isinstance(hostname, str) else hostname
+                  if norm_hostname in seen_hostnames:
+                      duplicate_hostnames.append(norm_hostname)
+                  else:
+                      seen_hostnames.add(norm_hostname)
+
+              if duplicate_ips:
+                  print(
+                      f"Error: duplicate active lease IPs detected in valid_leases: {sorted(set(duplicate_ips), key=str)!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if duplicate_macs:
+                  print(
+                      f"Error: duplicate active lease MACs detected in valid_leases: {sorted(set(duplicate_macs), key=str)!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              if duplicate_hostnames:
+                  print(
+                      f"Error: duplicate active lease hostnames detected in valid_leases: {sorted(set(duplicate_hostnames), key=str)!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              if len(valid_leases) != expected_count:
+                  print(
+                      f"Error: unexpected active lease count after filtering known leases: "
+                      f"expected={expected_count}, actual={len(valid_leases)}, leases={leases!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              expected_total = expected_count + len(expired_entries) + len(fallback_entries)
+              if dhcp.get("count") != expected_total or len(leases) != expected_total:
+                  print(
+                      f"Error: lease count mismatch. expected_total={expected_total} "
+                      f"(active={expected_count}, expired={len(expired_entries)}, fallback={len(fallback_entries)}), "
+                      f"dhcp.count={dhcp.get('count')!r}, len(leases)={len(leases)}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              actual_leases = [
+                  {
+                      "mac": entry.get("mac"),
+                      "ip": entry.get("ip"),
+                      "hostname": entry.get("hostname"),
+                      "expiry_epoch": entry.get("expiry_epoch"),
+                  }
+                  for entry in valid_leases
+              ]
+              if actual_leases != expected_leases:
+                  print(
+                      f"Error: lease field/epoch mismatch. expected={expected_leases!r}, actual={actual_leases!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              for idx, entry in enumerate(valid_leases):
+                  if entry.get("status") != "active":
+                      print(f"Error: lease[{idx}] status expected 'active', got {entry.get('status')!r}", file=sys.stderr)
+                      sys.exit(1)
+                  active_epoch = entry.get("expiry_epoch")
+                  if isinstance(active_epoch, bool) or not isinstance(active_epoch, int):
+                      print(
+                          f"Error: lease[{idx}] invalid expiry_epoch: {active_epoch!r}",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  if active_epoch <= expired_entry_epoch:
+                      print(
+                          f"Error: lease[{idx}] expiry_epoch ({active_epoch}) is not greater than "
+                          f"expired lease expiry_epoch ({expired_entry_epoch})",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  rem = entry.get("remaining_seconds")
+                  if not isinstance(rem, int) or isinstance(rem, bool) or rem < 0:
+                      print(f"Error: lease[{idx}] invalid remaining_seconds: {rem!r}", file=sys.stderr)
+                      sys.exit(1)
+
+              report_proc = subprocess.run(
+                  [
+                      "sudo",
+                      "-E",
+                      "python3",
+                      "/root/nh_report_summary.py",
+                      "--run-setup",
+                      "--setup-path",
+                      "/root/nh_setup.sh",
+                      "--essid-scan",
+                      "--strict-schema",
+                      "--require-essid-scan",
+                      "--fail-on-warnings",
+                      "--fail-on-errors",
+                      "--fail-on-fallback",
+                      "--json-out",
+                  ],
+                  env=env,
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if report_proc.returncode != 0:
+                  print(f"Error: nh_report_summary.py failed on dirty leases file (rc={report_proc.returncode})", file=sys.stderr)
+                  print(report_proc.stderr, file=sys.stderr)
+                  sys.exit(1)
+
+              digest = json.loads(report_proc.stdout)
+              if digest.get("valid_schema") is not True or digest.get("dhcp_lease_count") != expected_total:
+                  print(
+                      f"Error: digest dhcp_lease_count mismatch. expected_total={expected_total}, digest={digest!r}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              print(
+                  f"Verified active expiry_epoch > expired ({expired_entry_epoch}), unique active lease IPs/MACs/hostnames, "
+                  f"zero unknown leases, and dhcp_lease_count={expected_total} "
+                  f"(active={expected_count}, expired={len(expired_entries)}, fallback={len(fallback_entries)})."
+              )
+          finally:
+              if os.path.exists(dirty_path):
+                  os.unlink(dirty_path)
+          PY
+
+      - name: Negative test - duplicate active and expired lease collisions fail validation
+        run: |
+          python3 - << 'PY'
+          import json
+          import subprocess
+          import sys
+
+          validator_code = """
+          import json
+          import sys
+
+          payload = json.load(sys.stdin)
+          leases = ((payload.get("dhcp_leases") or {}).get("leases")) or []
+          active = [e for e in leases if e.get("status") == "active"]
+          expired = [e for e in leases if e.get("status") == "expired"]
+
+          seen_ips, seen_macs, seen_hosts = set(), set(), set()
+          for entry in active:
+              ip = entry.get("ip")
+              mac = entry.get("mac").lower() if isinstance(entry.get("mac"), str) else entry.get("mac")
+              host = entry.get("hostname").lower() if isinstance(entry.get("hostname"), str) else entry.get("hostname")
+              if ip in seen_ips:
+                  print(f"duplicate active ip: {ip}", file=sys.stderr)
+                  sys.exit(1)
+              if mac in seen_macs:
+                  print(f"duplicate active mac: {mac}", file=sys.stderr)
+                  sys.exit(1)
+              if host in seen_hosts:
+                  print(f"duplicate active hostname: {host}", file=sys.stderr)
+                  sys.exit(1)
+              seen_ips.add(ip)
+              seen_macs.add(mac)
+              seen_hosts.add(host)
+
+          seen_expired_ips = set()
+          for entry in expired:
+              ip = entry.get("ip")
+              if ip in seen_expired_ips:
+                  print(f"duplicate expired ip: {ip}", file=sys.stderr)
+                  sys.exit(1)
+              seen_expired_ips.add(ip)
+          """
+
+          cases = {
+              "duplicate-ip": {
+                  "dhcp_leases": {
+                      "readable": True,
+                      "leases": [
+                          {"status": "active", "ip": "192.168.50.10", "mac": "aa:bb:cc:dd:ee:01", "hostname": "client-1"},
+                          {"status": "active", "ip": "192.168.50.10", "mac": "aa:bb:cc:dd:ee:02", "hostname": "client-2"},
+                      ],
+                  }
+              },
+              "duplicate-mac": {
+                  "dhcp_leases": {
+                      "readable": True,
+                      "leases": [
+                          {"status": "active", "ip": "192.168.50.10", "mac": "aa:bb:cc:dd:ee:01", "hostname": "client-1"},
+                          {"status": "active", "ip": "192.168.50.11", "mac": "AA:BB:CC:DD:EE:01", "hostname": "client-2"},
+                      ],
+                  }
+              },
+              "duplicate-hostname": {
+                  "dhcp_leases": {
+                      "readable": True,
+                      "leases": [
+                          {"status": "active", "ip": "192.168.50.10", "mac": "aa:bb:cc:dd:ee:01", "hostname": "client-1"},
+                          {"status": "active", "ip": "192.168.50.11", "mac": "aa:bb:cc:dd:ee:02", "hostname": "CLIENT-1"},
+                      ],
+                  }
+              },
+              "duplicate-expired-ip": {
+                  "dhcp_leases": {
+                      "readable": True,
+                      "leases": [
+                          {
+                              "status": "expired",
+                              "ip": "192.168.50.99",
+                              "mac": "aa:bb:cc:dd:ee:99",
+                              "hostname": "expired-1",
+                              "expiry_epoch": 1700000000,
+                              "remaining_seconds": 0,
+                          },
+                          {
+                              "status": "expired",
+                              "ip": "192.168.50.99",
+                              "mac": "aa:bb:cc:dd:ee:98",
+                              "hostname": "expired-2",
+                              "expiry_epoch": 1700000000,
+                              "remaining_seconds": 0,
+                          },
+                      ],
+                  }
+              },
+          }
+
+          for name, sample_payload in cases.items():
+              proc = subprocess.run(
+                  [sys.executable, "-c", validator_code],
+                  input=json.dumps(sample_payload),
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+              if proc.returncode == 0:
+                  print(f"Error: negative test {name} unexpectedly passed validation.", file=sys.stderr)
+                  sys.exit(1)
+              print(f"Negative test {name} rejected as expected (rc={proc.returncode}): {proc.stderr.strip()}")
+          PY
+
+  verify-digests:
+    needs: [validate, validate-leases-fixture]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository for baseline digest
+        uses: actions/checkout@v4
+
+      - name: Download all nh-ci-py* artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: nh-ci-py*
+          path: downloaded-artifacts
+          merge-multiple: true
+
+      - name: Verify valid_schema, baseline file parity, and write step summary
+        env:
+          BASELINE_PATH: .github/ci/nh-digest-baseline.json
+        run: |
+          python3 - << 'PY'
+          import glob
+          import json
+          import os
+          import re
+          import sys
+
+          expected_versions = ["3.10", "3.11", "3.12", "3.13"]
+          baseline_path = os.environ["BASELINE_PATH"]
+
+          if not os.path.isfile(baseline_path):
+              print(f"Error: Committed baseline file not found at {baseline_path}", file=sys.stderr)
+              sys.exit(1)
+
+          with open(baseline_path, "r", encoding="utf-8") as fh:
+              baseline_data = json.load(fh)
+
+          if not isinstance(baseline_data, dict):
+              print(f"Error: Baseline file {baseline_path} must contain a JSON object.", file=sys.stderr)
+              sys.exit(1)
+
+          digest_paths = sorted(glob.glob("downloaded-artifacts/nh-digest-py*.json"))
+          found = {}
+
+          for path in digest_paths:
+              match = re.search(r"nh-digest-py(.+)\.json$", os.path.basename(path))
+              version = match.group(1) if match else os.path.basename(path)
+              with open(path, "r", encoding="utf-8") as fh:
+                  data = json.load(fh)
+              found[version] = (path, data)
+              print(f"py{version}: valid_schema={data.get('valid_schema')} ({path})")
+
+          rows = []
+          drift_versions = []
+          all_versions = sorted(set(expected_versions) | set(found.keys()))
+          for version in all_versions:
+              if version not in found:
+                  rows.append(
+                      f"| `{version}` | missing | - | - | - | - | - | FAIL (missing) |"
+                  )
+                  continue
+              _, data = found[version]
+              is_dict = isinstance(data, dict)
+              valid_schema = data.get("valid_schema") if is_dict else None
+              warnings = data.get("preflight_warnings", "-") if is_dict else "-"
+              errors = data.get("preflight_errors", "-") if is_dict else "-"
+              fallback = data.get("essid_fallback", "-") if is_dict else "-"
+              essid_count = data.get("essid_count", "-") if is_dict else "-"
+              lease_count = data.get("dhcp_lease_count", "-") if is_dict else "-"
+
+              schema_ok = is_dict and valid_schema is True
+              matches_baseline = is_dict and data == baseline_data
+              if schema_ok and matches_baseline:
+                  status = "PASS"
+              elif not schema_ok:
+                  status = "FAIL (schema)"
+              else:
+                  status = "FAIL (drift)"
+                  drift_versions.append(version)
+
+              rows.append(
+                  f"| `{version}` | `{valid_schema}` | `{warnings}` | `{errors}` | `{fallback}` | `{essid_count}` | `{lease_count}` | {status} |"
+              )
+
+          summary_lines = [
+              "## NetHunter CI Digest Summary",
+              "",
+              f"Committed baseline: `{baseline_path}`",
+              "",
+              "| Python | `valid_schema` | Warnings | Errors | Fallback | ESSIDs | Leases | Status |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- |",
+              *rows,
+          ]
+          summary_md = "\n".join(summary_lines) + "\n"
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(summary_md)
+
+          missing = [v for v in expected_versions if v not in found]
+          if missing:
+              print(f"Error: Missing digest artifacts for Python versions: {', '.join(missing)}", file=sys.stderr)
+              sys.exit(1)
+
+          invalid = [
+              v for v, (_, data) in found.items()
+              if not isinstance(data, dict) or data.get("valid_schema") is not True
+          ]
+          if invalid:
+              print(f"Error: valid_schema is not true for Python versions: {', '.join(invalid)}", file=sys.stderr)
+              sys.exit(1)
+
+          if drift_versions:
+              print(
+                  f"Error: Digest differs from committed baseline ({baseline_path}) for Python versions: {', '.join(drift_versions)}",
+                  file=sys.stderr,
+              )
+              for v in drift_versions:
+                  print(
+                      f"  baseline: {json.dumps(baseline_data, sort_keys=True)}\n"
+                      f"  py{v}:     {json.dumps(found[v][1], sort_keys=True)}",
+                      file=sys.stderr,
+                  )
+              sys.exit(1)
+
+          print(
+              f"Verified valid_schema=true and parity with {baseline_path} across all {len(expected_versions)} Python versions."
+          )
+          PY
